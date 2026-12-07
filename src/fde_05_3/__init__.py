@@ -1,9 +1,26 @@
 """FDE Module 05.3: Data Residency, PII, Auditability & AI Governance."""
 
 from fde_05_3.governance import (
+    GovernanceBlockedError,
     assess_eu_ai_act_milestones,
+    dispatch_if_approved,
     evaluate_governance_gate,
     redact_pii,
+)
+from fde_05_3.runtime import (
+    AuthenticatedPrincipal,
+    AuthorizationService,
+    DlpService,
+    GovernanceOrchestrator,
+    HttpAuthorizationService,
+    HttpDlpService,
+    InferenceProvider,
+    LayeredDlpService,
+    OpenAICompatibleInferenceProvider,
+    ProviderDeployment,
+    ProviderInventory,
+    SqliteAuditSink,
+    build_orchestrator_from_env,
 )
 from fde_05_3.schemas import (
     AiActMilestoneAssessment,
@@ -12,16 +29,33 @@ from fde_05_3.schemas import (
     DataResidencyPolicy,
     GovernanceEvaluationResult,
     GovernanceRequest,
+    RedactedEntityCounts,
 )
 
 __all__ = [
     "AiActMilestoneAssessment",
     "AiActRiskCategory",
     "AuditLogEntry",
+    "AuthenticatedPrincipal",
+    "AuthorizationService",
     "DataResidencyPolicy",
+    "DlpService",
+    "GovernanceBlockedError",
     "GovernanceEvaluationResult",
+    "GovernanceOrchestrator",
     "GovernanceRequest",
+    "HttpAuthorizationService",
+    "HttpDlpService",
+    "InferenceProvider",
+    "LayeredDlpService",
+    "OpenAICompatibleInferenceProvider",
+    "ProviderDeployment",
+    "ProviderInventory",
+    "RedactedEntityCounts",
+    "SqliteAuditSink",
     "assess_eu_ai_act_milestones",
+    "build_orchestrator_from_env",
+    "dispatch_if_approved",
     "evaluate_governance_gate",
     "redact_pii",
 ]
