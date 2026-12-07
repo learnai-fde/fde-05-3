@@ -445,4 +445,168 @@ def test_audit_hmac_identifiers_are_tenant_scoped():
     key = b"k" * 32
     request_a = _request(tenant_id="tenant-a", actor_subject="shared-user")
     request_b = _request(tenant_id="tenant-b", actor_subject="shared-user")
-    result_a = _evaluate(request_a, _policy(tenant_id="
+    result_a = _evaluate(request_a, _policy(tenant_id="tenant-a"), audit_key=key)
+    result_b = _evaluate(request_b, _policy(tenant_id="tenant-b"), audit_key=key)
+    assert result_a.audit_entry.actor_reference_hmac != result_b.audit_entry.actor_reference_hmac
+    assert result_a.audit_entry.request_reference_hmac != result_b.audit_entry.request_reference_hmac
+
+
+# Runtime integration adapters: these tests use local fakes, never call external services.
+class AllowAuth:
+    def __init__(self):
+        self.called = False
+
+    def authorize(self, principal, tenant_id, resource_ids):
+        self.called = True
+        assert principal.tenant_id == tenant_id
+        assert resource_ids == ("doc-customs-441",)
+
+
+class CaptureInference:
+    def __init__(self):
+        self.calls = []
+
+    def generate(self, deployment, prompt):
+        self.calls.append((deployment, prompt))
+        return "mock model response"
+
+
+def _runtime(tmp_path, audit_sink=None, auth=None, inference=None):
+    inventory_path = tmp_path / "providers.json"
+    inventory_path.write_text(
+        json.dumps(
+            {
+                "deployments": [
+                    {
+                        "model_id": "eu-hosted-triage-v1",
+                        "endpoint": "https://api.openai.com/v1",
+                        "inference_region": "eu-central",
+                        "storage_region": "eu-central",
+                        "retention_days": 0,
+                        "api_key_env": "TEST_PROVIDER_KEY",
+                    }
+                ]
+            }
+        )
+    )
+    auth = auth or AllowAuth()
+    inference = inference or CaptureInference()
+    sink = audit_sink or SqliteAuditSink(tmp_path / "audit.sqlite")
+    orchestrator = GovernanceOrchestrator(
+        auth,
+        ProviderInventory(inventory_path),
+        LayeredDlpService(),
+        sink,
+        inference,
+        AUDIT_KEY,
+        "test-key-v1",
+        "policy-v1",
+        "evaluator-v17",
+    )
+    return orchestrator, auth, inference, sink
+
+
+def test_runtime_authorizes_redacts_persists_then_calls_inference(tmp_path):
+    orchestrator, auth, inference, sink = _runtime(tmp_path)
+    request = _request(prompt_text="Contact hans@example.de; secret sk-12345678901234567890")
+    response = orchestrator.run(
+        AuthenticatedPrincipal("anna", request.tenant_id),
+        request,
+        _policy(),
+        date(2026, 12, 7),
+    )
+    assert response == "mock model response"
+    assert auth.called
+    assert len(inference.calls) == 1
+    assert "hans@example.de" not in inference.calls[0][1]
+    assert "sk-12345678901234567890" not in inference.calls[0][1]
+    with sqlite3.connect(sink.path) as db:
+        row = db.execute("SELECT event_json FROM audit_events").fetchone()
+    assert row and '"decision":"approved"' in row[0]
+
+
+def test_runtime_uses_provider_inventory_not_request_regions(tmp_path):
+    orchestrator, _, inference, _ = _runtime(tmp_path)
+    request = _request(target_region="attacker-region", storage_region="attacker-region")
+    orchestrator.run(
+        AuthenticatedPrincipal("anna", request.tenant_id),
+        request,
+        _policy(),
+        date(2026, 12, 7),
+    )
+    deployment, _ = inference.calls[0]
+    assert deployment.inference_region == "eu-central"
+
+
+def test_runtime_rejects_cross_tenant_before_inference(tmp_path):
+    orchestrator, _, inference, _ = _runtime(tmp_path)
+    request = _request()
+    with pytest.raises(PermissionError, match="tenant must match"):
+        orchestrator.run(
+            AuthenticatedPrincipal("intruder", "other-tenant"),
+            request,
+            _policy(),
+            date(2026, 12, 7),
+        )
+    assert inference.calls == []
+
+
+def test_audit_sink_is_append_only(tmp_path):
+    orchestrator, _, _, sink = _runtime(tmp_path)
+    request = _request()
+    orchestrator.run(
+        AuthenticatedPrincipal("anna", request.tenant_id),
+        request,
+        _policy(),
+        date(2026, 12, 7),
+    )
+    with sqlite3.connect(sink.path) as db:
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            db.execute("DELETE FROM audit_events")
+
+
+def test_audit_persistence_failure_prevents_inference(tmp_path):
+    class BrokenSink:
+        def append(self, entry):
+            raise OSError("disk unavailable")
+
+    orchestrator, _, inference, _ = _runtime(tmp_path, audit_sink=BrokenSink())
+    request = _request()
+    with pytest.raises(OSError, match="disk unavailable"):
+        orchestrator.run(
+            AuthenticatedPrincipal("anna", request.tenant_id),
+            request,
+            _policy(),
+            date(2026, 12, 7),
+        )
+    assert inference.calls == []
+
+
+def test_dlp_redacts_common_secret_pattern():
+    cleaned, counts = LayeredDlpService().inspect_and_redact("token sk-12345678901234567890")
+    assert "sk-12345678901234567890" not in cleaned
+    assert counts["api_key"] == 1
+
+
+def test_http_dlp_adapter_requires_https_and_fails_closed_without_token(monkeypatch):
+    with pytest.raises(ValueError, match="HTTPS"):
+        HttpDlpService("http://insecure.example/dlp")
+    monkeypatch.delenv("DLP_SERVICE_TOKEN", raising=False)
+    with pytest.raises(RuntimeError, match="credential"):
+        HttpDlpService("https://dlp.example/inspect").inspect_and_redact("hello")
+
+
+def test_runtime_factory_requires_explicit_deployment_configuration(monkeypatch):
+    from fde_05_3.runtime import build_orchestrator_from_env
+
+    for name in (
+        "AUTHZ_SERVICE_URL",
+        "DLP_SERVICE_URL",
+        "AUDIT_HMAC_KEY_B64",
+        "AUDIT_KEY_ID",
+        "POLICY_VERSION",
+        "EVALUATOR_VERSION",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    with pytest.raises(RuntimeError, match="missing required runtime configuration"):
+        build_orchestrator_from_env()
