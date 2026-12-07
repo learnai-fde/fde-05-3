@@ -1,0 +1,12 @@
+{
+  "deployments": [
+    {
+      "model_id": "replace-with-approved-model-id",
+      "endpoint": "https://YOUR-REGIONAL-ENDPOINT.example/v1",
+      "inference_region": "REPLACE_WITH_VERIFIED_REGION",
+      "storage_region": "REPLACE_WITH_VERIFIED_REGION",
+      "retention_days": 0,
+      "api_key_env": "OPENAI_API_KEY"
+    }
+  ]
+}
